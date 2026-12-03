@@ -996,9 +996,10 @@ fn yt_detail(f: &mut Frame, area: Rect, t: &Item, previews: &mut std::collection
     thumb(f, art, proto, if t.thumb.is_some() { &loading } else { "no art" });
 
     let dash = |s: &str| if s.is_empty() { "—".to_string() } else { s.to_string() };
+    let vw = (meta.width as usize).saturating_sub(11);
     let row = |k: &str, v: String| Line::from(vec![
         Span::styled(format!("{k:<11}"), Style::new().fg(MUTED)),
-        Span::styled(v, Style::new().fg(TEXT)),
+        Span::styled(fit(&v, vw), Style::new().fg(TEXT)),
     ]);
     let (count_label, count) = match t.plays.rsplit_once(' ') {
         Some((n, "views")) => ("Views", n.to_string()),
@@ -1007,10 +1008,10 @@ fn yt_detail(f: &mut Frame, area: Rect, t: &Item, previews: &mut std::collection
     };
     let lines = vec![
         Line::from(vec![
-            Span::styled(t.title.clone(), Style::new().fg(TEXT).bold()),
+            Span::styled(fit(&t.title, (meta.width as usize).saturating_sub(3)), Style::new().fg(TEXT).bold()),
             Span::styled(if t.explicit { "  E" } else { "" }, Style::new().fg(MUTED)),
         ]),
-        Line::from(Span::styled(t.artist.clone(), Style::new().fg(ACCENT))),
+        Line::from(Span::styled(fit(&t.artist, meta.width as usize), Style::new().fg(ACCENT))),
         Line::raw(""),
         Line::from(vec![Span::styled(format!("{:<11}", "Type"), Style::new().fg(MUTED)), t.kind.label().fg(match t.kind { Kind::Song => ACCENT, Kind::MusicVideo => CHANGED, Kind::Video => TEXT })]),
         row("Album", dash(&t.album)),
