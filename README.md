@@ -4,6 +4,26 @@ A TUI for managing your music library: **download songs from YouTube Music** and
 
 Browse your files like a normal file manager, pick a song, search Spotify for it, compare the current tags against Spotify's side by side, tweak anything you like, and write it back to the file, including the highest-quality album art available.
 
+![File browser, clean layout: artist and title of each song, with the cover and tags of the selected one](docs/screenshots/browser.png)
+
+## Screenshots
+
+**Download from YouTube Music** (press `2`): results with type, album, length and play count, and the cover of the selected one.
+
+![YouTube Music search results with song details and cover art](docs/screenshots/download.png)
+
+Every download is confirmed first. When it finishes you can go straight on to tagging.
+
+![Download confirmation and the post-download menu](docs/screenshots/download-confirm-menu.png)
+
+**Tag from Spotify**: the search is prefilled from the file's tags, and each result shows its runtime against the file's.
+
+![Spotify search results next to the file's current tags](docs/screenshots/spotify-search.png)
+
+**Review** what will change before anything is written.
+
+![Review screen: current tags above, Spotify's below, with changed fields highlighted](docs/screenshots/review.png)
+
 ## Features
 
 - **File-manager home screen** with two layouts you can flip between with `P`:
