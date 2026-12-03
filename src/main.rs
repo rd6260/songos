@@ -5,6 +5,7 @@ mod lrclib;
 mod spotify;
 mod tags;
 mod ui;
+mod ytmusic;
 
 use anyhow::Result;
 use app::App;
@@ -41,6 +42,7 @@ fn main() -> Result<()> {
         }
         Ok(())
     })();
+    app.shutdown();
     ratatui::restore();
     res
 }

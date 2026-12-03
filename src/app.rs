@@ -1,8 +1,9 @@
-use crate::browser::{Browser, Ev};
+use crate::browser::{Browser, Ev, Mode};
 use crate::config::Config;
 use crate::lrclib::{Rec, Ver};
 use crate::spotify::{Spotify, Track};
 use crate::tags::{self, Field, Tags};
+use crate::ytmusic::{self, Item, Progress};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use image::DynamicImage;
 use ratatui::widgets::ListState;
@@ -14,7 +15,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(PartialEq, Clone, Copy)]
-pub enum Screen { Browser, Search, Compare, Lyrics, LyricsReview }
+pub enum Screen { Browser, Search, Compare, Lyrics, LyricsReview, Download }
+/// Top-level pages, switched with the number keys. Tagging flows return to the one they started from.
+#[derive(PartialEq, Clone, Copy)]
+pub enum Tab { Files, Download }
 #[derive(PartialEq, Clone, Copy)]
 pub enum Focus { Input, Results }
 
@@ -27,6 +31,48 @@ pub enum Msg {
     LyricsLoaded(PathBuf, Result<(Tags, String, Option<DynamicImage>), String>),
     Peek(PathBuf, Option<(Tags, usize, Option<(DynamicImage, (u32, u32))>)>),
     Best(String, Result<(Vec<u8>, DynamicImage), String>),
+    YtSearch(u64, Result<Vec<Item>, String>),
+    DlProgress(Progress),
+    /// Downloaded file, plus a warning when tagging it failed.
+    DlDone(Result<(PathBuf, Option<String>), String>),
+}
+
+/// Tab 2: YouTube Music search and download.
+pub struct Dl {
+    pub query: Input,
+    pub focus: Focus,
+    pub results: Vec<Item>,
+    pub list: ListState,
+    pub searching: bool,
+    pub searched: bool,
+    pub job: Option<Job>,
+    /// Result waiting for a y/n before it is downloaded.
+    pub confirm: Option<Item>,
+    /// What to do with the file that was just downloaded.
+    pub menu: Option<DlMenu>,
+}
+
+impl Dl {
+    pub fn selected(&self) -> Option<&Item> { self.list.selected().and_then(|i| self.results.get(i)) }
+}
+
+pub struct Job {
+    pub item: Item,
+    pub stem: String,
+    pub started: std::time::Instant,
+    pub progress: Option<f64>,
+    pub stage: &'static str,
+    handle: ytmusic::Handle,
+}
+
+pub const DL_ACTIONS: [&str; 3] = ["Tag from Spotify", "Tag lyrics from LRCLIB", "Cancel"];
+
+pub struct DlMenu {
+    pub path: PathBuf,
+    pub list: ListState,
+    /// Saved from the Spotify / LRCLIB flows, shown as ticks.
+    pub tagged: bool,
+    pub lyrics: bool,
 }
 
 #[derive(Default, Clone)]
@@ -215,6 +261,11 @@ pub struct App {
     pub status: Option<(String, bool)>,
     pub tick: usize,
     pub quit: bool,
+
+    pub tab: Tab,
+    pub dl: Dl,
+    dl_seq: u64,
+    pub music_dir: PathBuf,
 }
 
 impl App {
@@ -230,6 +281,9 @@ impl App {
             previews: HashMap::new(), pending: HashSet::new(),
             peek: None, peek_pending: None,
             cmp: None, lyr: None, lyr_seq: 0, lyr_ver: Ver::Synced, loading: None, status: None, tick: 0, quit: false,
+            tab: Tab::Files,
+            dl: Dl { query: Input::default(), focus: Focus::Input, results: vec![], list: ListState::default(), searching: false, searched: false, job: None, confirm: None, menu: None },
+            dl_seq: 0, music_dir: cfg.music_dir(),
         }
     }
 
@@ -260,9 +314,8 @@ impl App {
                         let name = file_name(Some(&new_path));
                         self.path = Some(new_path);
                         self.cmp = None;
-                        self.peek = None;
-                        self.screen = Screen::Browser;
-                        self.br.reload(Some(name.clone()));
+                        if let Some(m) = self.dl.menu.as_mut().filter(|_| self.tab == Tab::Download) { m.tagged = true; }
+                        self.return_home(Some(name.clone()));
                         self.ok(format!("Saved ✓  {name}"));
                     }
                     Err(e) => {
@@ -292,16 +345,15 @@ impl App {
                     self.loading = None;
                     match r {
                         Ok((t, current, img)) => self.open_lyrics(path, t, current, img),
-                        Err(e) => { self.screen = Screen::Browser; self.err(format!("Couldn't read tags: {e}")); }
+                        Err(e) => { self.screen = self.home_screen(); self.err(format!("Couldn't read tags: {e}")); }
                     }
                 }
                 Msg::LyricSaved(r) => match r {
                     Ok(()) => {
                         let name = file_name(self.path.as_deref());
                         self.lyr = None;
-                        self.peek = None;
-                        self.screen = Screen::Browser;
-                        self.br.reload(Some(name.clone()));
+                        if let Some(m) = self.dl.menu.as_mut().filter(|_| self.tab == Tab::Download) { m.lyrics = true; }
+                        self.return_home(Some(name.clone()));
                         self.ok(format!("Lyrics saved ✓  {name}"));
                     }
                     Err(e) => {
@@ -320,6 +372,47 @@ impl App {
                 Msg::Preview(url, img) => {
                     self.pending.remove(&url);
                     if let Some(img) = img { self.previews.insert(url, self.picker.new_resize_protocol(img)); }
+                }
+                Msg::YtSearch(seq, r) if seq == self.dl_seq => {
+                    self.dl.searching = false;
+                    self.dl.searched = true;
+                    match r {
+                        Ok(t) => {
+                            self.dl.list.select(if t.is_empty() { None } else { Some(0) });
+                            if t.is_empty() { self.err("No results — try a simpler query"); } else { self.status = None; }
+                            if !t.is_empty() { self.dl.focus = Focus::Results; }
+                            self.dl.results = t;
+                            self.ensure_dl_thumb();
+                        }
+                        Err(e) => self.err(e),
+                    }
+                }
+                Msg::YtSearch(..) => {}
+                Msg::DlProgress(p) => if let Some(j) = self.dl.job.as_mut() {
+                    match p {
+                        Progress::Fraction(f) => { j.progress = Some(f); j.stage = "Downloading best audio…"; }
+                        Progress::Converting => { j.progress = Some(1.0); j.stage = "Converting to MP3 (320 kbps)…"; }
+                        Progress::Tagging => { j.progress = Some(1.0); j.stage = "Writing tags & cover art…"; }
+                    }
+                },
+                Msg::DlDone(r) => {
+                    self.dl.job = None;
+                    let top = matches!(self.screen, Screen::Browser | Screen::Download);
+                    match r {
+                        Ok((path, warn)) => {
+                            let name = file_name(Some(&path));
+                            let mut list = ListState::default();
+                            list.select(Some(0));
+                            self.dl.menu = Some(DlMenu { path, list, tagged: false, lyrics: false });
+                            self.peek = None;
+                            self.br.reload(None);
+                            if let Some(w) = warn { self.err(w); }
+                            else if self.screen == Screen::Download { self.ok(format!("Downloaded ✓  {name}")); }
+                            else if top { self.ok(format!("Downloaded ✓  {name} — press 2 to tag it")); }
+                        }
+                        Err(e) if e == "cancelled" => if top { self.ok("Download cancelled") },
+                        Err(e) => if top { self.err(format!("Download failed: {e}")) },
+                    }
                 }
                 Msg::Best(url, r) => {
                     let picker = &self.picker;
@@ -363,7 +456,15 @@ impl App {
     }
 
     fn ensure_preview(&mut self) {
-        let Some(url) = self.selected_track().and_then(|t| t.cover_url.clone()) else { return };
+        if let Some(url) = self.selected_track().and_then(|t| t.cover_url.clone()) { self.fetch_thumb(url); }
+    }
+
+    fn ensure_dl_thumb(&mut self) {
+        if let Some(url) = self.dl.selected().and_then(|t| t.thumb.clone()) { self.fetch_thumb(url); }
+    }
+
+    /// Download and decode a small cover into `previews`, once per URL.
+    fn fetch_thumb(&mut self, url: String) {
         if self.previews.contains_key(&url) || !self.pending.insert(url.clone()) { return; }
         let (sp, tx) = (self.spotify.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -391,11 +492,174 @@ impl App {
             Screen::Compare => self.key_compare(k),
             Screen::Lyrics => self.key_lyrics(k),
             Screen::LyricsReview => self.key_lyric_review(k),
+            Screen::Download => self.key_download(k),
         }
+    }
+
+    /// Kill a running download (and remove its partial files) before exiting.
+    pub fn shutdown(&mut self) {
+        if let Some(j) = self.dl.job.take() { j.handle.cancel(); }
+    }
+
+    fn home_screen(&self) -> Screen {
+        match self.tab { Tab::Files => Screen::Browser, Tab::Download => Screen::Download }
+    }
+
+    fn switch_tab(&mut self, t: Tab) {
+        self.tab = t;
+        self.status = None;
+        self.screen = self.home_screen();
+        if t == Tab::Download && self.dl.results.is_empty() { self.dl.focus = Focus::Input; }
+    }
+
+    /// Leave a tagging flow for the tab it started from. Coming back to tab 2 shows the
+    /// post-download menu again (for the possibly renamed file) so the other option can be used.
+    fn return_home(&mut self, select: Option<String>) {
+        self.peek = None;
+        self.screen = self.home_screen();
+        self.br.reload(select);
+        if let (Tab::Download, Some(m), Some(p)) = (self.tab, self.dl.menu.as_mut(), self.path.clone()) {
+            m.path = p;
+            m.list.select(Some(if !m.tagged { 0 } else if !m.lyrics { 1 } else { 2 }));
+        }
+    }
+
+    // ---------- tab 2: YouTube Music ----------
+    fn key_download(&mut self, k: KeyEvent) {
+        let dl = &mut self.dl;
+        // 2 again: back to the search box (closing the confirm prompt or post-download menu).
+        // Typing in the box keeps the digit; a running download keeps its overlay.
+        if k.code == KeyCode::Char('2') && dl.job.is_none() && (dl.focus != Focus::Input || dl.menu.is_some() || dl.confirm.is_some()) {
+            dl.menu = None;
+            dl.confirm = None;
+            dl.focus = Focus::Input;
+            self.status = None;
+            return;
+        }
+        if dl.confirm.is_some() {
+            match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    if let Some(item) = dl.confirm.take() { self.start_download(item); }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => dl.confirm = None,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(m) = dl.menu.as_mut() {
+            let cur = m.list.selected().unwrap_or(0);
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => m.list.select(Some((cur + 1).min(DL_ACTIONS.len() - 1))),
+                KeyCode::Up | KeyCode::Char('k') => m.list.select(Some(cur.saturating_sub(1))),
+                KeyCode::Esc | KeyCode::Char('q') => { dl.menu = None; self.status = None; }
+                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                    let path = m.path.clone();
+                    match cur {
+                        0 => self.load_song(path),
+                        1 => self.load_lyrics(path),
+                        _ => { dl.menu = None; self.status = None; }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(j) = dl.job.as_ref() {
+            match k.code {
+                KeyCode::Char('x') if j.progress.is_none_or(|p| p < 1.0) => { j.handle.cancel(); }
+                KeyCode::Char('1') => self.switch_tab(Tab::Files),
+                _ => {}
+            }
+            return;
+        }
+        match dl.focus {
+            Focus::Input => match k.code {
+                KeyCode::Enter => self.dl_search(),
+                KeyCode::Esc => { dl.focus = Focus::Results; self.status = None; }
+                KeyCode::Down | KeyCode::Tab if !dl.results.is_empty() => dl.focus = Focus::Results,
+                _ => { dl.query.key(&k); }
+            },
+            Focus::Results => {
+                self.status = None;
+                let (cur, n) = (dl.list.selected().unwrap_or(0), dl.results.len());
+                match k.code {
+                    KeyCode::Char('1') => self.switch_tab(Tab::Files),
+                    KeyCode::Char('q') => self.quit = true,
+                    KeyCode::Esc | KeyCode::Tab | KeyCode::Char('/') | KeyCode::Char('i') => dl.focus = Focus::Input,
+                    KeyCode::Up | KeyCode::Char('k') if n > 0 => dl.list.select(Some(cur.saturating_sub(1))),
+                    KeyCode::Down | KeyCode::Char('j') if n > 0 => dl.list.select(Some((cur + 1).min(n - 1))),
+                    KeyCode::PageUp if n > 0 => dl.list.select(Some(cur.saturating_sub(10))),
+                    KeyCode::PageDown if n > 0 => dl.list.select(Some((cur + 10).min(n - 1))),
+                    KeyCode::Home | KeyCode::Char('g') if n > 0 => dl.list.select(Some(0)),
+                    KeyCode::End | KeyCode::Char('G') if n > 0 => dl.list.select(Some(n - 1)),
+                    KeyCode::Enter => self.ask_download(),
+                    _ => {}
+                }
+                self.ensure_dl_thumb();
+            }
+        }
+    }
+
+    fn dl_search(&mut self) {
+        let q = self.dl.query.text.trim().to_string();
+        if q.is_empty() { return; }
+        self.dl_seq += 1;
+        let seq = self.dl_seq;
+        self.dl.searching = true;
+        self.status = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = ytmusic::search(&q).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::YtSearch(seq, r));
+        });
+    }
+
+    /// yt-dlp on a worker thread, then basic tags + cover so the file looks right in the browser.
+    /// Check the selected result can be saved, then ask before downloading it.
+    fn ask_download(&mut self) {
+        let Some(item) = self.dl.selected().cloned() else { return };
+        let stem = item.file_stem();
+        if stem.is_empty() { return self.err("Can't make a file name from this title"); }
+        if let Some(p) = ytmusic::existing(&self.music_dir, &stem) {
+            return self.err(format!("Already in your music folder: {}", file_name(Some(&p))));
+        }
+        self.dl.confirm = Some(item);
+    }
+
+    fn start_download(&mut self, item: Item) {
+        let dir = self.music_dir.clone();
+        let stem = item.file_stem();
+        let handle = ytmusic::Handle::default();
+        self.dl.job = Some(Job { item: item.clone(), stem: stem.clone(), started: std::time::Instant::now(), progress: None, stage: "Starting yt-dlp…", handle: handle.clone() });
+        self.status = None;
+        let (sp, tx) = (self.spotify.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let ptx = tx.clone();
+            let r = ytmusic::download(&item, &dir, &stem, &handle, |p| { let _ = ptx.send(Msg::DlProgress(p)); })
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|d| {
+                    if d.path.as_os_str().is_empty() || !d.path.exists() { return Err("yt-dlp didn't report the saved file".to_string()); }
+                    let _ = tx.send(Msg::DlProgress(Progress::Tagging));
+                    let mut t = Tags::default();
+                    t.set(Field::Title, item.title.clone());
+                    t.set(Field::Artist, item.artists.join(", "));
+                    t.set(Field::Album, if d.album.is_empty() { item.album.clone() } else { d.album.clone() });
+                    if item.kind == ytmusic::Kind::Song { t.set(Field::Year, d.year.clone()); }
+                    let ok_img = |b: Vec<u8>| image::guess_format(&b).is_ok().then_some(b);
+                    let cover = item.cover_hi.as_deref().and_then(|u| sp.download(u).ok()).and_then(ok_img)
+                        .or_else(|| item.thumb.as_deref().and_then(|u| sp.download(u).ok()).and_then(ok_img));
+                    let warn = tags::write(&d.path, &t, cover.as_deref()).err().map(|e| format!("Downloaded, but writing tags failed: {e:#}"));
+                    Ok((d.path, warn))
+                });
+            let _ = tx.send(Msg::DlDone(r));
+        });
     }
 
     fn key_browser(&mut self, k: KeyEvent) {
         self.status = None;
+        if k.code == KeyCode::Char('2') && self.br.popup.is_none() && matches!(self.br.mode, Mode::Normal) {
+            return self.switch_tab(Tab::Download);
+        }
         // a refresh means tags may have changed on disk
         if matches!(k.code, KeyCode::Char('u') | KeyCode::Char('r')) { self.peek = None; }
         match self.br.key(k) {
@@ -409,10 +673,8 @@ impl App {
     }
 
     fn back_to_browser(&mut self) {
-        self.peek = None;
         self.status = None;
-        self.screen = Screen::Browser;
-        self.br.reload(None);
+        self.return_home(None);
     }
 
     /// Read the file on a worker thread (tags, embedded lyrics, cover decode can be slow
@@ -621,7 +883,7 @@ impl App {
                 self.screen = Screen::Search;
             }
             Err(e) => {
-                self.screen = Screen::Browser;
+                self.screen = self.home_screen();
                 self.err(format!("Couldn't read tags: {e}"));
             }
         }

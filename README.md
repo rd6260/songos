@@ -1,6 +1,6 @@
 # songos
 
-A TUI for managing your music library. Right now it does one thing well: **fixing song tags and cover art using Spotify**.
+A TUI for managing your music library: **download songs from YouTube Music** and **fix song tags, cover art and lyrics** using Spotify and LRCLIB.
 
 Browse your files like a normal file manager, pick a song, search Spotify for it, compare the current tags against Spotify's side by side, tweak anything you like, and write it back to the file, including the highest-quality album art available.
 
@@ -14,6 +14,7 @@ Browse your files like a normal file manager, pick a song, search Spotify for it
 - **Review screen**: current tags on top, new tags below. Edit any field, choose whether to replace the cover, and rename the file (with a one-key `ARTIST - TITLE` toggle).
 - Saves in the background with a progress indicator and a confirmation step first.
 - Cover art is fetched at the best resolution available (often 2000×2000 or more, not Spotify's 640px API version).
+- **YouTube Music downloads** on a second page (press `2`; `1` goes back): search shows title, artist, album, type (song / music video / video), length, play or view count and cover art. `Enter` downloads the best audio stream into your music folder as a 320 kbps MP3, tags it with title, artist, album, year and full-size cover, then offers *Tag from Spotify* and *Tag lyrics from LRCLIB*.
 - Supported files: `mp3`, `flac`, `m4a`, `ogg`, `opus`, `wav`, `aac`.
 
 ## Installation
@@ -36,6 +37,8 @@ Both put a `songos` binary in `~/.cargo/bin`, so make sure that's on your `PATH`
 
 To try it without installing: `cargo run --release`.
 
+Downloading needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and `ffmpeg` on your `PATH` (recent yt-dlp also wants a JavaScript runtime such as deno or node for YouTube).
+
 ### Terminal
 
 Album art is drawn with whichever image protocol your terminal supports (Kitty, Sixel, iTerm2), and falls back to coloured half-blocks everywhere else. Kitty, WezTerm, Ghostty and foot give the sharpest results. A terminal of at least 25 rows works best for the review screen.
@@ -56,7 +59,7 @@ songos needs Spotify API credentials.
 }
 ```
 
-`music_dir` is optional and is where the file browser starts (default `~/Music`).
+`music_dir` is optional and is where the file browser starts and downloads are saved (default `~/Music`).
 
 songos also keeps `~/.config/songos/state.json` to remember your sort order and layout.
 
@@ -87,6 +90,7 @@ Select a song, press `Enter`, choose **Tag from Spotify**, press `Enter` to sear
 | `P` | Toggle detailed / clean layout |
 | `u` | Refresh / rescan |
 | `.` | Show / hide hidden files |
+| `2` | YouTube Music download page |
 | `q` | Quit |
 
 `/` and `f` match the file name (for `f`, the path relative to the current folder) and, once loaded, the artist and title.
@@ -101,6 +105,23 @@ Select a song, press `Enter`, choose **Tag from Spotify**, press `Enter` to sear
 | `Enter` (on a result) | Review this track |
 | `/` | Back to the query box |
 | `Esc` | Query box, or back to the browser from the query |
+
+### Download (YouTube Music)
+
+| Key | Action |
+| --- | --- |
+| `Enter` (in the query) | Search YouTube Music |
+| `↓` / `Tab` | Move to the results |
+| `Esc` (in the query) | Leave the query box (so `1` / `q` work) |
+| `↑` `↓` / `j` `k`, `g` / `G` | Browse results |
+| `Enter` (on a result) | Download it, after confirming with `y` / `Enter` (`n` / `Esc` cancels) |
+| `/` / `Esc` / `2` | Back to the query box (`2` also closes the confirm prompt or the post-download menu) |
+| `x` | Cancel the running download (partial files are removed) |
+| `1` | Back to the file browser (a running download keeps going) |
+
+When the download finishes a menu offers **Tag from Spotify**, **Tag lyrics from LRCLIB** or **Cancel**. Finishing either flow brings you back to the menu, so you can do the other one too.
+
+Files are named `ARTIST - TITLE.mp3`; video titles that already read `X - Y` are used as they are. If a file with that name is already in the music folder, the download is refused rather than overwriting it. The best stream YouTube offers (usually Opus at about 130–160 kbps without Premium) is converted with ffmpeg to MP3 at 320 kbps CBR, the highest MP3 setting.
 
 ### Review
 

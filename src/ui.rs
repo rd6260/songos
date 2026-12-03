@@ -2,6 +2,7 @@ use crate::app::*;
 use crate::browser::{ACTIONS, Layout as BrowserLayout, Mode, Popup, Sort};
 use crate::spotify::Track;
 use crate::tags::{Field, Tags};
+use crate::ytmusic::{Item, Kind};
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
@@ -72,7 +73,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             push(format!("{} items", app.br.visible.len()));
             if !app.br.filter.is_empty() { push(format!("find “{}”", app.br.filter)); }
         }
+        if let Some(j) = &app.dl.job { push(format!("↓ downloading {}", j.progress.map(|p| format!("{:.0}%", p * 100.0)).unwrap_or_default())); }
+        else if app.dl.menu.is_some() { push("↓ download ready — press 2".into()); }
     }
+    else if app.screen == Screen::Download { push("Download from YouTube Music".into()); }
     else if matches!(app.screen, Screen::Lyrics | Screen::LyricsReview) { push("Tag lyrics from LRCLIB".into()); }
     else { push("Tag from Spotify".into()); }
     if matches!(app.screen, Screen::Search | Screen::Compare | Screen::Lyrics | Screen::LyricsReview) {
@@ -88,6 +92,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Compare => compare(f, body, app),
         Screen::Lyrics => lyrics_search(f, body, app),
         Screen::LyricsReview => lyrics_review(f, body, app),
+        Screen::Download => download(f, body, app),
     }
 
     // footer: status wins over hints
@@ -99,8 +104,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 (Some(_), _) => key_hint(&[("↑↓", "move"), ("↵", "choose"), ("esc", "close")]),
                 (_, Mode::Goto { .. }) => key_hint(&[("type", "jump to match"), ("↵", "stay here"), ("esc", "cancel")]),
                 (_, Mode::Find(_)) => key_hint(&[("type", "find in this folder and below"), ("↵", "keep results"), ("esc", "clear")]),
-                _ => key_hint(&[("↑↓", "move"), ("↵/l", "open"), ("h", "up"), ("s", "sort"), ("/", "go to"), ("n/N", "next/prev"), ("f", "find"), ("P", "layout"), ("u", "refresh"), (".", "hidden"), ("q", "quit")]),
+                _ => key_hint(&[("↑↓", "move"), ("↵/l", "open"), ("h", "up"), ("s", "sort"), ("/", "go to"), ("n/N", "next/prev"), ("f", "find"), ("P", "layout"), ("u", "refresh"), (".", "hidden"), ("2", "download"), ("q", "quit")]),
             },
+            Screen::Download => {
+                let dl = &app.dl;
+                if dl.confirm.is_some() { key_hint(&[("y/↵", "download"), ("n/esc", "cancel"), ("2", "search")]) }
+                else if dl.menu.is_some() { key_hint(&[("↑↓", "move"), ("↵", "choose"), ("esc", "close"), ("2", "search")]) }
+                else if let Some(j) = &dl.job {
+                    if j.progress.is_some_and(|p| p >= 1.0) { key_hint(&[("…", "finishing up"), ("1", "files")]) }
+                    else { key_hint(&[("x", "cancel download"), ("1", "files")]) }
+                }
+                else if dl.focus == Focus::Input { key_hint(&[("↵", "search youtube music"), ("↓", "results"), ("esc", "leave query")]) }
+                else { key_hint(&[("↑↓", "browse"), ("↵", "download"), ("/ or 2", "edit query"), ("1", "files"), ("q", "quit")]) }
+            }
             Screen::Search => match app.focus {
                 Focus::Input => key_hint(&[("↵", "search spotify"), ("↓", "results"), ("esc", "back")]),
                 Focus::Results => key_hint(&[("↑↓", "browse"), ("↵", "pick track"), ("/", "edit query"), ("esc", "query")]),
@@ -854,4 +870,189 @@ fn lyrics_review(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(start) = r.saving {
         saving_overlay(f, area, tick, start.elapsed(), file, "Writing lyrics…", "Saving");
     }
+}
+
+// ---------------------------------------------------------------- download (YouTube Music)
+fn kind_badge(k: Kind) -> Span<'static> {
+    match k {
+        Kind::Song => Span::styled(" song", Style::new().fg(ACCENT)),
+        Kind::MusicVideo => Span::styled(" music video", Style::new().fg(CHANGED)),
+        Kind::Video => Span::styled(" video", Style::new().fg(MUTED)),
+    }
+}
+
+/// `~/Music` instead of `/home/me/Music`.
+fn tilde(p: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|h| p.strip_prefix(h).ok().map(|r| r.to_path_buf())) {
+        Some(r) => format!("~/{}", r.display()),
+        None => p.display().to_string(),
+    }
+}
+
+fn download(f: &mut Frame, area: Rect, app: &mut App) {
+    let tick = app.tick;
+    let [inp, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(4)]).areas(area);
+    let dl = &mut app.dl;
+    let idle = dl.menu.is_none() && dl.job.is_none();
+    input_box(f, inp, &format!("Search YouTube Music  ·  saves to {}", tilde(&app.music_dir)), &dl.query, idle && dl.focus == Focus::Input, "song title artist…");
+
+    if dl.results.is_empty() {
+        let msg = if dl.searching { format!("{} Searching YouTube Music…", SPIN[tick / 2 % 10]) }
+            else if dl.searched { "Nothing found".to_string() }
+            else { "Press ↵ to search YouTube Music".to_string() };
+        f.render_widget(panel(title("Results", false), false), body);
+        f.render_widget(Paragraph::new(msg).style(Style::new().fg(MUTED)).alignment(Alignment::Center), center_v(body.inner(Margin::new(1, 1)), 1));
+    } else {
+        let [left, right] = Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)]).areas(body);
+        let active = dl.focus == Focus::Results;
+        let w = left.width.saturating_sub(6) as usize;
+        let items: Vec<ListItem> = dl.results.iter().map(|t| {
+            let badge = kind_badge(t.kind);
+            let bw = badge.content.chars().count() + if t.explicit { 2 } else { 0 };
+            let sub: Vec<&str> = [t.artist.as_str(), t.album.as_str(), t.duration.as_str(), t.plays.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(trunc(&t.title, w.saturating_sub(bw)), Style::new().fg(TEXT).bold()),
+                    Span::styled(if t.explicit { " E" } else { "" }, Style::new().fg(MUTED)),
+                    badge,
+                ]),
+                Line::from(Span::styled(trunc(&sub.join(" · "), w), Style::new().fg(MUTED))),
+            ])
+        }).collect();
+        let list = List::new(items)
+            .block(panel(title(&format!("Results ({})", dl.results.len()), active), active))
+            .highlight_style(Style::new().bg(SEL_BG))
+            .highlight_symbol("▍ ")
+            .highlight_spacing(HighlightSpacing::Always);
+        f.render_stateful_widget(list, left, &mut dl.list);
+        if let Some(t) = dl.selected().cloned() {
+            yt_detail(f, right, &t, &mut app.previews, tick);
+        }
+    }
+
+    let dl = &mut app.dl;
+    if let Some(j) = &dl.job {
+        progress_overlay(f, area, tick, j);
+    }
+    if let Some(t) = &dl.confirm {
+        let w = 64.min(area.width);
+        let iw = w.saturating_sub(4) as usize;
+        let sub: Vec<&str> = [t.kind.label(), t.album.as_str(), t.duration.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+        let lines = vec![
+            Line::from(Span::styled("Download this?", Style::new().fg(TEXT).bold())),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled(trunc(&t.title, iw.saturating_sub(t.artist.chars().count().min(iw / 2) + 5)), Style::new().fg(TEXT).bold()),
+                Span::styled(format!("  {}", trunc(&t.artist, iw / 2)), Style::new().fg(ACCENT)),
+            ]),
+            Line::from(Span::styled(trunc(&sub.join(" · "), iw), Style::new().fg(MUTED))),
+            Line::raw(""),
+            Line::from(Span::styled(trunc(&format!("→ {}.{}", t.file_stem(), crate::ytmusic::EXT), iw), Style::new().fg(CHANGED))),
+            Line::from(Span::styled(trunc(&format!("  in {}  ·  MP3 320 kbps", tilde(&app.music_dir)), iw), Style::new().fg(MUTED))),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled(" y ", Style::new().fg(Color::Black).bg(ACCENT).bold()), Span::styled(" Download   ", Style::new().fg(TEXT)),
+                Span::styled(" n ", Style::new().fg(Color::Black).bg(BAD).bold()), Span::styled(" Cancel", Style::new().fg(TEXT)),
+            ]),
+        ];
+        let h = lines.len() as u16 + 2;
+        let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h.min(area.height) };
+        f.render_widget(Clear, r);
+        let block = panel(title("Confirm", true), true);
+        let inner = block.inner(r);
+        f.render_widget(block, r);
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+    if let Some(m) = dl.menu.as_mut() {
+        let done = [m.tagged, m.lyrics, false];
+        let items: Vec<ListItem> = DL_ACTIONS.iter().enumerate().map(|(i, a)| {
+            let cancel = i == DL_ACTIONS.len() - 1;
+            ListItem::new(Line::from(vec![
+                Span::styled(if cancel { "✕ " } else { "♪ " }, Style::new().fg(if cancel { BAD } else { ACCENT })),
+                Span::styled(*a, Style::new().fg(TEXT)),
+                Span::styled(if done[i] { "  ✓ saved" } else { "" }, Style::new().fg(ACCENT)),
+            ]))
+        }).collect();
+        let name = m.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        popup(f, area, &format!("Downloaded ✓ {}", trunc(&name, 34)), items, &mut m.list, 52);
+    }
+}
+
+/// Cover on top, everything YouTube Music told us below (mirrors `detail`).
+fn yt_detail(f: &mut Frame, area: Rect, t: &Item, previews: &mut std::collections::HashMap<String, ratatui_image::protocol::StatefulProtocol>, tick: usize) {
+    let block = panel(title(&format!("{} info", t.kind.label()), false), false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let meta_h = 10u16.min(inner.height.saturating_sub(4));
+    let art_h = inner.height.saturating_sub(meta_h + 1);
+    let [art, _, meta] = Layout::vertical([Constraint::Length(art_h), Constraint::Length(1), Constraint::Length(meta_h)]).areas(inner);
+    // album art is square; video thumbnails are 4:3
+    let ratio = if t.kind == Kind::Song { 2 } else { 3 };
+    let aw = (art.height * ratio).min(art.width);
+    let art = Rect { x: art.x + (art.width - aw) / 2, width: aw, ..art };
+    let loading = format!("{} loading art", SPIN[tick / 2 % 10]);
+    let proto = t.thumb.as_ref().and_then(|u| previews.get_mut(u));
+    thumb(f, art, proto, if t.thumb.is_some() { &loading } else { "no art" });
+
+    let dash = |s: &str| if s.is_empty() { "—".to_string() } else { s.to_string() };
+    let row = |k: &str, v: String| Line::from(vec![
+        Span::styled(format!("{k:<11}"), Style::new().fg(MUTED)),
+        Span::styled(v, Style::new().fg(TEXT)),
+    ]);
+    let (count_label, count) = match t.plays.rsplit_once(' ') {
+        Some((n, "views")) => ("Views", n.to_string()),
+        Some((n, _)) => ("Plays", n.to_string()),
+        None => ("Plays", String::new()),
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(t.title.clone(), Style::new().fg(TEXT).bold()),
+            Span::styled(if t.explicit { "  E" } else { "" }, Style::new().fg(MUTED)),
+        ]),
+        Line::from(Span::styled(t.artist.clone(), Style::new().fg(ACCENT))),
+        Line::raw(""),
+        Line::from(vec![Span::styled(format!("{:<11}", "Type"), Style::new().fg(MUTED)), t.kind.label().fg(match t.kind { Kind::Song => ACCENT, Kind::MusicVideo => CHANGED, Kind::Video => TEXT })]),
+        row("Album", dash(&t.album)),
+        row("Length", dash(&t.duration)),
+        row(count_label, dash(&count)),
+        row("Explicit", if t.explicit { "yes".into() } else { "no".into() }),
+        row("Video ID", t.video_id.clone()),
+        row("Saves as", format!("{}.{}", t.file_stem(), crate::ytmusic::EXT)),
+    ];
+    f.render_widget(Paragraph::new(lines), meta);
+}
+
+/// Download progress: a real percentage while yt-dlp reports one, a moving bar otherwise.
+fn progress_overlay(f: &mut Frame, area: Rect, tick: usize, j: &Job) {
+    let w = 60.min(area.width);
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(8) / 2, width: w, height: 8.min(area.height) };
+    f.render_widget(Clear, r);
+    let block = panel(title("Downloading", true), true);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let bar_w = inner.width.saturating_sub(7) as usize;
+    let (bar, pct) = match j.progress {
+        Some(p) if p < 1.0 => {
+            let n = (p * bar_w as f64).round() as usize;
+            (format!("{}{}", "█".repeat(n), "░".repeat(bar_w - n.min(bar_w))), format!(" {:>4.0}%", p * 100.0))
+        }
+        _ => {
+            let seg = (bar_w / 4).max(3);
+            let span = bar_w.saturating_sub(seg).max(1);
+            let t = tick % (span * 2);
+            let pos = if t < span { t } else { span * 2 - t };
+            ((0..bar_w).map(|i| if i >= pos && i < pos + seg { '█' } else { '░' }).collect(), String::new())
+        }
+    };
+    let iw = inner.width as usize;
+    let lines = vec![
+        Line::from(vec![Span::styled(format!("{} ", SPIN[tick / 2 % 10]), Style::new().fg(ACCENT).bold()), Span::styled(j.stage, Style::new().fg(TEXT).bold())]),
+        Line::from(Span::styled(trunc(&format!("{} — {}", j.item.title, j.item.artist), iw), Style::new().fg(MUTED))),
+        Line::from(Span::styled(trunc(&format!("→ {}.{}", j.stem, crate::ytmusic::EXT), iw), Style::new().fg(DIM))),
+        Line::raw(""),
+        Line::from(vec![Span::styled(bar, Style::new().fg(ACCENT)), Span::styled(pct, Style::new().fg(TEXT).bold())]),
+        Line::from(Span::styled(format!("{:.1}s", j.started.elapsed().as_secs_f32()), Style::new().fg(DIM))),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
 }
